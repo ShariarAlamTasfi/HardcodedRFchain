@@ -1,0 +1,11 @@
+/bin/
+/rf-runs/
+/runs/
+/tmp/
+*.db
+*.db-lock
+*.key
+*.exe
+private-keys.json
+.env
+.env.*
