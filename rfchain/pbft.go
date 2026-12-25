@@ -384,7 +384,7 @@ func NewPBFTEngine(cfg Config, domain, member string, key ed25519.PrivateKey, re
 	if height == ^uint64(0) {
 		return nil, errors.New("PBFT sequence exhausted")
 	}
-	e := &PBFTEngine{cfg: cfg, domain: domain, member: member, key: append(ed25519.PrivateKey(nil), key...), hooks: hooks, client: &http.Client{Timeout: 1500 * time.Millisecond}, timeout: 2 * time.Second, lastProgress: time.Now(), futureChanges: map[uint64]map[string]PBFTViewChange{}, results: map[string]PBFTResult{}, stop: make(chan struct{}), done: make(chan struct{}), notify: make(chan struct{}, 1)}
+	e := &PBFTEngine{cfg: cfg, domain: domain, member: member, key: append(ed25519.PrivateKey(nil), key...), hooks: hooks, client: &http.Client{Timeout: 4 * time.Second}, timeout: 2 * time.Second, lastProgress: time.Now(), futureChanges: map[uint64]map[string]PBFTViewChange{}, results: map[string]PBFTResult{}, stop: make(chan struct{}), done: make(chan struct{}), notify: make(chan struct{}, 1)}
 	e.persistent = PBFTPersistent{Version: 3, Network: cfg.Network, Domain: domain, Member: member, Height: height + 1, Previous: previous}
 	if restored != nil {
 		e.persistent = clonePBFT(*restored)
@@ -524,7 +524,7 @@ func (e *PBFTEngine) send(member Member, env PBFTEnvelope) {
 		return
 	}
 	body, _ := json.Marshal(env)
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(member.URL, "/")+"/pbft/message", bytes.NewReader(body))
 	if err != nil {
@@ -724,16 +724,20 @@ func (e *PBFTEngine) handleLocked(env PBFTEnvelope) ([]PBFTEnvelope, error) {
 		if s.Round.PrePrepare != nil && s.Round.PrePrepare.Vote.Digest != v.Digest {
 			return nil, errors.New("primary equivocated")
 		}
+		if s.Round.PrePrepare != nil && s.Round.PrePrepare.Vote.Digest == v.Digest && s.Round.OwnPrepare != nil {
+			return e.progressLocked()
+		}
 		if s.NewView != nil && s.NewView.Value != nil && EntryHash(s.NewView.Value.Entry) != v.Digest {
 			return nil, errors.New("PRE-PREPARE differs from certified NEW-VIEW value")
 		}
-		// Fresh proposals use committee wall clocks. A value already prepared or
-		// carried in a certified NEW-VIEW retains its immutable timestamp across
-		// a leader change.
+		// Fresh proposals enforce a strict future clock-skew bound (250ms) and a
+		// delivery/retry age window (5s) so slow disks or legitimate 500ms retries
+		// do not stall PBFT into repeated view changes.
+		const maxProposalAgeMillis uint64 = 5000
 		preserved := s.NewView != nil && ((s.Prepared != nil && EntryHash(s.Prepared.PrePrepare.Value.Entry) == v.Digest) || (s.NewView.View == v.View && s.NewView.Value != nil && EntryHash(s.NewView.Value.Entry) == v.Digest))
 		if e.cfg.Consensus == "pbft-v3" && s.Round.PrePrepare == nil && !preserved {
 			now := uint64(time.Now().UnixMilli())
-			if p.Value.Proposal.Timestamp+MaxClockSkewMillis < now || p.Value.Proposal.Timestamp > now+MaxClockSkewMillis {
+			if p.Value.Proposal.Timestamp+maxProposalAgeMillis < now || p.Value.Proposal.Timestamp > now+MaxClockSkewMillis {
 				return nil, errors.New("fresh PRE-PREPARE timestamp outside clock-skew bound")
 			}
 		}
@@ -996,14 +1000,29 @@ func (e *PBFTEngine) tryProposeLocked() []PBFTEnvelope {
 	}
 	value := PBFTValue{Proposal: p, Entry: entry}
 	pp := PBFTPrePrepare{Vote: e.voteLocked(PBFTPrePrepareStage, value), Value: value}
-	env := PBFTEnvelope{PrePrepare: &pp}
+	if s.NewView != nil && s.NewView.Value != nil && EntryHash(s.NewView.Value.Entry) != pp.Vote.Digest {
+		return nil
+	}
 	// Record PRE-PREPARE and local PREPARE synchronously before unlocking so a
-	// subsequent timer tick cannot emit a conflicting timestamp for this slot.
-	next, err := e.handleLocked(env)
+	// subsequent timer tick cannot emit a conflicting timestamp for this slot,
+	// without redundantly re-evaluating the entire batch.
+	s.Round.PrePrepare = &pp
+	out := []PBFTEnvelope{{PrePrepare: &pp}}
+	if s.Round.OwnPrepare == nil {
+		vote := e.voteLocked(PBFTPrepareStage, value)
+		s.Round.OwnPrepare = &vote
+		s.Round.Prepares, _ = addPBFTVote(s.Round.Prepares, vote)
+		if err := e.persistLocked(); err != nil {
+			return nil
+		}
+		out = append(out, PBFTEnvelope{Prepare: &vote})
+		e.lastProgress = time.Now()
+	}
+	next, err := e.progressLocked()
 	if err != nil {
 		return nil
 	}
-	return append([]PBFTEnvelope{env}, next...)
+	return append(out, next...)
 }
 
 func (e *PBFTEngine) loop() {
@@ -1109,7 +1128,7 @@ func (e *PBFTEngine) catchUp() {
 		if m.ID == e.member {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(m.URL, "/")+"/pbft/history?from="+strconv.FormatUint(height+1, 10), nil)
 		resp, err := e.client.Do(req)
 		if err != nil {
@@ -1173,7 +1192,7 @@ func (e *PBFTEngine) Handler() http.Handler {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
 		d, v, err := e.Submit(ctx, c)
 		if err != nil {

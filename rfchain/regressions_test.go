@@ -216,7 +216,7 @@ func TestRegression_BatchAppliedMarkerDoesNotDuplicateChildEvents(t *testing.T) 
 func TestRegression_NewViewValuePreservedWithoutPrepared(t *testing.T) {
 	h, e, _ := pbftPhaseFixture(t)
 	e.cfg.Consensus = "pbft-v3"
-	oldTS := uint64(time.Now().Add(-500 * time.Millisecond).UnixMilli())
+	oldTS := uint64(time.Now().Add(-10 * time.Second).UnixMilli())
 	p := Proposal{Height: e.persistent.Height, Previous: e.persistent.Previous, Timestamp: oldTS, Command: pbftTick(h, "nv-preserved", 0)}
 	entry, err := e.hooks.Evaluate(p)
 	if err != nil {
@@ -238,6 +238,36 @@ func TestRegression_NewViewValuePreservedWithoutPrepared(t *testing.T) {
 	pp := PBFTPrePrepare{Vote: ppVote, Value: val}
 	if _, err := e.handleLocked(PBFTEnvelope{PrePrepare: &pp}); err != nil {
 		t.Fatalf("certified NEW-VIEW value should skip fresh clock-skew bound: %v", err)
+	}
+}
+
+func TestRegression_DelayedPrePrepareRetryAcceptedWithinAgeWindow(t *testing.T) {
+	h, e, _ := pbftPhaseFixture(t)
+	e.cfg.Consensus = "pbft-v3"
+	makePP := func(id string, ts uint64) PBFTPrePrepare {
+		p := Proposal{Height: e.persistent.Height, Previous: e.persistent.Previous, Timestamp: ts, Command: pbftTick(h, id, 0)}
+		entry, err := e.hooks.Evaluate(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leader := PBFTLeader(h.cfg, "MS0", 0)
+		v := SignPBFTVote(PBFTVote{Network: h.cfg.Network, Domain: "MS0", View: 0, Height: p.Height, Previous: p.Previous, Digest: EntryHash(entry), Stage: PBFTPrePrepareStage, Member: leader}, h.members["MS0"][leader])
+		return PBFTPrePrepare{Vote: v, Value: PBFTValue{Proposal: p, Entry: entry}}
+	}
+	// Too old (>5s) must be rejected.
+	tooOld := makePP("too-old", uint64(time.Now().Add(-6*time.Second).UnixMilli()))
+	if _, err := e.handleLocked(PBFTEnvelope{PrePrepare: &tooOld}); err == nil {
+		t.Fatal("accepted fresh PRE-PREPARE older than age window")
+	}
+	// Too far in future (>250ms) must still be rejected.
+	tooFuture := makePP("too-future", uint64(time.Now().Add(600*time.Millisecond).UnixMilli()))
+	if _, err := e.handleLocked(PBFTEnvelope{PrePrepare: &tooFuture}); err == nil {
+		t.Fatal("accepted fresh PRE-PREPARE beyond future clock-skew bound")
+	}
+	// 800ms delayed / retried PRE-PREPARE must succeed (slow disk / 500ms retry).
+	delayed := makePP("delayed-ok", uint64(time.Now().Add(-800*time.Millisecond).UnixMilli()))
+	if _, err := e.handleLocked(PBFTEnvelope{PrePrepare: &delayed}); err != nil {
+		t.Fatalf("rejected legitimate 800ms delayed PRE-PREPARE: %v", err)
 	}
 }
 

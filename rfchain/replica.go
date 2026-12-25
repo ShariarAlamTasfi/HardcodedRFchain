@@ -573,7 +573,7 @@ type Client struct {
 }
 
 func NewClient(cfg Config) *Client {
-	return &Client{cfg: cfg, HTTPClient: &http.Client{Timeout: 10 * time.Second}}
+	return &Client{cfg: cfg, HTTPClient: &http.Client{Timeout: 25 * time.Second}}
 }
 
 func (c *Client) http(ctx context.Context, member Member, endpoint string, input, output interface{}) error {
